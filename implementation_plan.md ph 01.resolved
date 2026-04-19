@@ -1,0 +1,634 @@
+# Inventory Management System — Full Implementation Plan
+
+## Overview
+
+A full-stack **Inventory Management System** built with **Next.js 14 App Router**, **shadcn/ui + Tailwind CSS**, **Supabase** (database + auth), and **Resend** for email. The system supports two roles — **Admin** and **Member** — and covers the full loop: setup inventory → members take items → system logs usage → admin reviews.
+
+> [!NOTE]
+> **Keycloak is deferred** — authentication for this phase uses **Supabase Auth** (email + magic link / email+password). Keycloak OIDC will be integrated in a future phase as a drop-in replacement.
+
+---
+
+## Stack Summary
+
+| Layer | Technology |
+|---|---|
+| Frontend | Next.js 14+ (App Router), shadcn/ui, Tailwind CSS |
+| Backend | Next.js API Routes + Server Actions |
+| Auth | **Supabase Auth** (email + password / magic link) ✅ Phase 1 |
+| Auth (future) | Keycloak OIDC via NextAuth.js ⏳ Deferred |
+| Database | **Supabase (PostgreSQL)** — hosted, with RLS |
+| ORM / Client | **Supabase JS Client** (`@supabase/supabase-js`) + `@supabase/ssr` |
+| Email | **Resend** (invite emails) |
+| Validation | Zod (client + server) |
+| Notifications | Sonner (toast via shadcn) |
+
+---
+
+## Project Structure (Target)
+
+```
+inventory-app/
+├── app/
+│   ├── (auth)/
+│   │   └── login/page.tsx              # Keycloak redirect login page
+│   ├── (dashboard)/
+│   │   ├── layout.tsx                  # Sidebar + Topbar shell
+│   │   ├── dashboard/page.tsx          # Stats overview
+│   │   ├── inventory/
+│   │   │   ├── page.tsx                # Product list (searchable, filterable)
+│   │   │   └── [id]/page.tsx           # Product detail + history
+│   │   ├── categories/page.tsx         # Category CRUD (admin)
+│   │   ├── logs/page.tsx               # Usage logs
+│   │   └── admin/
+│   │       ├── users/page.tsx          # User management + invite
+│   │       └── alerts/page.tsx         # Alert review
+│   ├── invite/
+│   │   ├── accept/page.tsx             # Invite token landing
+│   │   └── callback/page.tsx           # Post-registration callback
+│   ├── api/
+│   │   ├── auth/[...nextauth]/route.ts # NextAuth Keycloak handler
+│   │   ├── products/
+│   │   │   ├── route.ts                # GET list, POST create
+│   │   │   └── [id]/
+│   │   │       ├── route.ts            # GET, PATCH, DELETE
+│   │   │       └── quantity/route.ts   # PATCH stock adjustment
+│   │   ├── categories/
+│   │   │   ├── route.ts
+│   │   │   └── [id]/route.ts
+│   │   ├── transactions/
+│   │   │   ├── route.ts                # POST take item, GET all (admin)
+│   │   │   └── me/route.ts             # GET own transactions (member)
+│   │   ├── users/
+│   │   │   ├── route.ts                # GET all users (admin)
+│   │   │   └── [id]/
+│   │   │       ├── role/route.ts       # PATCH role
+│   │   │       └── route.ts            # DELETE (deactivate)
+│   │   └── invite/
+│   │       ├── route.ts                # POST send invite
+│   │       ├── validate/route.ts       # GET validate token
+│   │       └── accept/route.ts         # POST consume token
+│   └── layout.tsx
+├── components/
+│   ├── ui/                             # shadcn/ui auto-generated
+│   ├── dashboard/
+│   │   ├── StatsCard.tsx
+│   │   ├── AlertBanner.tsx
+│   │   └── RecentTransactionsFeed.tsx
+│   ├── inventory/
+│   │   ├── ProductTable.tsx
+│   │   ├── ProductForm.tsx             # Add/Edit product dialog
+│   │   ├── TakeItemDialog.tsx
+│   │   ├── StockBadge.tsx
+│   │   └── ProductDetail.tsx
+│   ├── categories/
+│   │   └── CategoryManager.tsx
+│   ├── logs/
+│   │   └── LogsTable.tsx
+│   ├── admin/
+│   │   ├── InviteMemberDialog.tsx
+│   │   └── UserTable.tsx
+│   └── shared/
+│       ├── AppSidebar.tsx
+│       ├── Topbar.tsx
+│       └── ConfirmDialog.tsx
+├── lib/
+│   ├── prisma.ts                       # Singleton Prisma client
+│   ├── auth.ts                         # NextAuth config + role helpers
+│   ├── mailer.ts                       # Nodemailer/Resend wrapper
+│   ├── tokens.ts                       # Invite token generation + hashing
+│   └── validators/
+│       ├── product.ts                  # Zod schemas
+│       ├── transaction.ts
+│       └── invite.ts
+├── prisma/
+│   ├── schema.prisma
+│   └── seed.ts
+├── middleware.ts                        # Route protection + role checks
+├── docker-compose.yml
+├── .env.example
+└── README.md
+```
+
+---
+
+## Phase 1 — Project Bootstrap & Infrastructure
+
+### 1.1 Initialize Next.js Project
+
+```bash
+npx create-next-app@latest inventory-app \
+  --typescript --tailwind --app --src-dir=false \
+  --import-alias "@/*" --no-git
+```
+
+### 1.2 Install shadcn/ui
+
+```bash
+cd inventory-app
+npx shadcn@latest init -t next
+```
+
+**shadcn components to add:**
+```bash
+npx shadcn@latest add button card badge alert dialog
+npx shadcn@latest add input textarea select form label
+npx shadcn@latest add table dropdown-menu separator
+npx shadcn@latest add skeleton sonner
+npx shadcn@latest add popover calendar
+npx shadcn@latest add sidebar
+```
+
+### 1.3 Install Core Dependencies
+
+```bash
+# Supabase
+npm install @supabase/supabase-js @supabase/ssr
+
+# Validation + Forms
+npm install zod react-hook-form @hookform/resolvers
+
+# Email
+npm install resend
+```
+
+### 1.4 Supabase Project Setup
+
+> **No Docker needed.** Create a free project at [supabase.com](https://supabase.com).
+
+1. Create a new project in Supabase Dashboard
+2. Go to **SQL Editor** and run the full schema (see **Phase 2**)
+3. Enable **Email Auth** in Authentication → Providers
+4. Copy `SUPABASE_URL` and `SUPABASE_ANON_KEY` from Project Settings → API
+
+### 1.5 Supabase Client Setup
+
+**[NEW] `lib/supabase/client.ts`** — Browser-side client (for Client Components)
+```typescript
+import { createBrowserClient } from '@supabase/ssr'
+export const createClient = () =>
+  createBrowserClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
+```
+
+**[NEW] `lib/supabase/server.ts`** — Server-side client (for Server Components / API routes)
+```typescript
+import { createServerClient } from '@supabase/ssr'
+import { cookies } from 'next/headers'
+export const createClient = () => createServerClient(...)
+```
+
+**[NEW] `lib/supabase/admin.ts`** — Admin client with `SERVICE_ROLE_KEY` for privileged operations (invite token writes, user role updates).
+
+### 1.6 Environment Variables
+
+**[NEW] `.env.example`**
+```env
+# Supabase
+NEXT_PUBLIC_SUPABASE_URL=https://xxxx.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=your_anon_key
+SUPABASE_SERVICE_ROLE_KEY=your_service_role_key
+
+# Email (Resend)
+RESEND_API_KEY=re_xxxxxxxxxxxx
+RESEND_FROM="Inventory System <no-reply@yourdomain.com>"
+
+# App
+NEXT_PUBLIC_APP_URL=http://localhost:3000
+```
+
+---
+
+## Phase 2 — Database Schema (Supabase)
+
+> See the full SQL schema in the companion file: **`supabase_schema.sql`**
+
+### 2.1 Tables
+
+| Table | Purpose |
+|---|---|
+| `profiles` | Extends `auth.users` — stores name, role (admin/member), isActive |
+| `categories` | Product groupings (Resistors, Tools, etc.) |
+| `products` | Inventory items with quantity + thresholds |
+| `transactions` | Immutable usage log (take / admin adjustments) |
+| `stock_alerts` | One active alert per product (LOW_STOCK / OVERSTOCK) |
+| `invite_tokens` | Hashed single-use invite links (72h expiry) |
+
+### 2.2 Enums (Postgres)
+
+```sql
+CREATE TYPE user_role AS ENUM ('admin', 'member');
+CREATE TYPE transaction_type AS ENUM ('take', 'admin_add', 'admin_remove');
+CREATE TYPE alert_type AS ENUM ('low_stock', 'overstock');
+```
+
+### 2.3 Row Level Security (RLS)
+
+All tables have RLS enabled. Key policies:
+
+| Table | Policy |
+|---|---|
+| `profiles` | User can read own profile; admin can read all |
+| `products` | Anyone authenticated can SELECT; only admin can INSERT/UPDATE/DELETE |
+| `categories` | Same as products |
+| `transactions` | Member: SELECT own rows only; Admin: SELECT all; INSERT: any auth user |
+| `stock_alerts` | Admin only (read/write) |
+| `invite_tokens` | Admin only (INSERT/SELECT); public SELECT by token hash for validation |
+
+### 2.4 Seed Data (Supabase SQL Editor)
+
+```sql
+INSERT INTO categories (name) VALUES
+  ('Resistors'), ('Capacitors'), ('Integrated Circuits'),
+  ('Tools'), ('Cables & Connectors'), ('Microcontrollers')
+ON CONFLICT (name) DO NOTHING;
+```
+
+### 2.5 Supabase Helper Types
+
+**[NEW] `lib/supabase/types.ts`** — Generated from Supabase CLI:
+```bash
+npx supabase gen types typescript --project-id your-project-id > lib/supabase/types.ts
+```
+
+---
+
+## Phase 3 — Authentication (Supabase Auth)
+
+> [!NOTE]
+> Keycloak is deferred. This phase uses **Supabase Auth** — email + password or magic link. Migration to Keycloak will be a future drop-in.
+
+### 3.1 Auth Flow
+
+```
+User → /login → signInWithPassword(email, password)
+     → Supabase returns session (access_token + refresh_token)
+     → Middleware reads session cookie → checks profiles.role
+     → Redirect to /dashboard
+```
+
+### 3.2 Middleware Route Protection
+
+**[NEW] `middleware.ts`** — Uses `@supabase/ssr` to:
+- Read session from cookies
+- No session → redirect `/login`
+- `/admin/*` → check `profiles.role = 'admin'`
+- All `/dashboard/*` → require authenticated session
+
+### 3.3 Auth Helpers
+
+**[NEW] `lib/auth/session.ts`** — Server-side helper:
+```typescript
+export async function getSession() { ... }     // returns user + profile
+export async function requireAuth() { ... }    // throws if not authed
+export async function requireAdmin() { ... }   // throws if not admin
+```
+
+### 3.4 Login Page
+
+**[NEW] `app/(auth)/login/page.tsx`** — shadcn `Card` with:
+- Email + Password fields (react-hook-form + Zod)
+- "Sign In" button → `supabase.auth.signInWithPassword()`
+- Optional: "Send Magic Link" tab → `supabase.auth.signInWithOtp()`
+
+### 3.5 Auth Callback Route
+
+**[NEW] `app/auth/callback/route.ts`** — Exchanges Supabase auth code for session + sets cookies.
+
+### 3.6 Profile Sync Trigger
+
+A Supabase database trigger creates a `profiles` row automatically on first user signup:
+```sql
+CREATE OR REPLACE FUNCTION handle_new_user()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO public.profiles (id, email, name, role)
+  VALUES (NEW.id, NEW.email, COALESCE(NEW.raw_user_meta_data->>'name', 'New User'), 'member');
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION handle_new_user();
+```
+
+---
+
+## Phase 4 — Invite System
+
+### 4.1 Token Utilities
+
+**[NEW] `lib/tokens.ts`**
+- `generateInviteToken()` → creates UUID raw token + SHA-256 hash
+- `hashToken(raw)` → SHA-256 hex digest
+- `isTokenExpired(expiresAt)` → boolean check
+
+### 4.2 Mailer
+
+**[NEW] `lib/mailer.ts`** — Nodemailer transporter with `sendInviteEmail(email, token)` function.
+
+### 4.3 Invite API Routes
+
+| Route | Description |
+|---|---|
+| **[NEW]** `POST /api/invite` | Admin sends invite → generates token, saves hash, sends email |
+| **[NEW]** `GET /api/invite/validate?token=` | Public — validates token is valid + unused |
+| **[NEW]** `POST /api/invite/accept` | Post-registration — marks token used, assigns `member` role via Keycloak Admin REST API |
+
+### 4.4 Invite Pages
+
+**[NEW] `app/invite/accept/page.tsx`** — Validates token, then redirects to Keycloak registration URL with `email` pre-filled.
+
+**[NEW] `app/invite/callback/page.tsx`** — Called by Keycloak post-registration. Consumes token + redirects to `/dashboard`.
+
+---
+
+## Phase 5 — Core Layout & Shell
+
+### 5.1 Dashboard Layout
+
+**[NEW] `app/(dashboard)/layout.tsx`** — Full app shell using shadcn `Sidebar` component with:
+  - Sidebar nav links: Dashboard, Inventory, Categories, Logs, Users (admin only), Alerts (admin only)
+  - Top bar with user avatar, role badge, logout button
+
+### 5.2 Shared Components
+
+**[NEW] `components/shared/AppSidebar.tsx`** — Navigation sidebar, role-aware (hides admin links for members).
+
+**[NEW] `components/shared/Topbar.tsx`** — Header with breadcrumb, user info, logout.
+
+**[NEW] `components/shared/ConfirmDialog.tsx`** — Reusable confirm/delete dialog using shadcn `AlertDialog`.
+
+---
+
+## Phase 6 — Dashboard Page
+
+**[NEW] `app/(dashboard)/dashboard/page.tsx`** — Server Component that fetches stats.
+
+**shadcn components used:** `Card`, `Badge`, `Alert`, `Skeleton`
+
+**Stats shown:**
+- Total Products (active)
+- Total Categories
+- Active Low-Stock Alerts
+- Recent 5 Transactions feed
+
+**[NEW] `components/dashboard/StatsCard.tsx`** — KPI card with icon + count.
+
+**[NEW] `components/dashboard/AlertBanner.tsx`** — Banner listing low-stock + overstock alerts.
+
+**[NEW] `components/dashboard/RecentTransactionsFeed.tsx`** — Last 5 transactions with user, product, quantity, time.
+
+---
+
+## Phase 7 — Category Management (Admin)
+
+**[NEW] `app/(dashboard)/categories/page.tsx`** — Admin-only page.
+
+**[NEW] `components/categories/CategoryManager.tsx`**:
+  - Lists all categories in a `Table`
+  - Inline Edit (Input + Button)
+  - Delete with `ConfirmDialog`
+  - Add new category via an inline form
+
+**API Routes:**
+- **[NEW]** `GET/POST /api/categories`
+- **[NEW]** `PATCH/DELETE /api/categories/[id]`
+
+**Zod validator:** `lib/validators/category.ts`
+
+---
+
+## Phase 8 — Product Management (Admin)
+
+### 8.1 Product List Page
+
+**[NEW] `app/(dashboard)/inventory/page.tsx`** — Server-rendered + Client search/filter.
+
+**[NEW] `components/inventory/ProductTable.tsx`** — shadcn `Table` with columns:
+- Name, SKU, Category, Quantity + unit, Status badge, Actions
+
+**Filters:**
+- Search by Name or SKU (shadcn `Input`)
+- Filter by Category (shadcn `Select`)
+- Filter by Stock Status: Normal / Low Stock / Overstock (shadcn `Select`)
+- Sort by Name / Quantity / Date Added (shadcn `Select`)
+
+**[NEW] `components/inventory/StockBadge.tsx`** — Renders colored `Badge`: 🟢 Normal | 🔴 Low Stock | 🟡 Overstock.
+
+### 8.2 Product Form (Add / Edit)
+
+**[NEW] `components/inventory/ProductForm.tsx`** — shadcn `Dialog` wrapping a `Form` with fields:
+
+| Field | Component |
+|---|---|
+| Name | Input |
+| SKU | Input |
+| Description | Textarea |
+| Category | Select |
+| Quantity | Input (number) |
+| Unit | Input (e.g., pcs, kg, m) |
+| Min Threshold | Input (number) |
+| Max Threshold | Input (number) |
+
+Validation via Zod + react-hook-form. Server Action on submit.
+
+### 8.3 Product Detail Page
+
+**[NEW] `app/(dashboard)/inventory/[id]/page.tsx`**
+- Product metadata + current stock
+- Full transaction history table for this product
+- "Take Item" and "Adjust Stock" (admin) buttons
+
+### 8.4 API Routes
+
+| Route | Method | Role |
+|---|---|---|
+| `/api/products` | GET | Admin, Member |
+| `/api/products` | POST | Admin |
+| `/api/products/[id]` | GET | Admin, Member |
+| `/api/products/[id]` | PATCH | Admin |
+| `/api/products/[id]` | DELETE (soft) | Admin |
+| `/api/products/[id]/quantity` | PATCH | Admin |
+
+---
+
+## Phase 9 — Take Item Flow (Members + Admin)
+
+### 9.1 Take Item Dialog
+
+**[NEW] `components/inventory/TakeItemDialog.tsx`** — shadcn `Dialog` triggered from product row/detail.
+
+Form fields:
+- Quantity (number, 1 to available stock)
+- Purpose/Reason (Textarea, min 10 chars)
+- Confirm Button
+
+Workflow:
+1. Client-side Zod validation
+2. `POST /api/transactions`
+3. Server: Prisma atomic transaction (decrement stock + create log)
+4. Server: stock alert upsert/delete logic
+5. Client: success `Sonner` toast + product data refresh
+
+### 9.2 Transactions API
+
+**[NEW] `POST /api/transactions`** — Takes item, creates log, updates stock + alert atomically.
+
+**[NEW] `GET /api/transactions`** — Admin: full log with filters.
+
+**[NEW] `GET /api/transactions/me`** — Member: own history only.
+
+---
+
+## Phase 10 — Usage Logs Page
+
+**[NEW] `app/(dashboard)/logs/page.tsx`**
+
+**[NEW] `components/logs/LogsTable.tsx`** — shadcn `Table` with columns:
+- Timestamp, Product, Category, Quantity, User, Action Type, Purpose/Note
+
+**Filters (Admin only):**
+- Date Range (shadcn `Calendar/Popover`)
+- Filter by User (Select)
+- Filter by Product (Select)
+- Filter by Action Type (Select)
+
+Member view: same table but pre-filtered to own records only, no user filter.
+
+---
+
+## Phase 11 — Admin: User Management
+
+**[NEW] `app/(dashboard)/admin/users/page.tsx`**
+
+**[NEW] `components/admin/UserTable.tsx`** — shadcn `Table`:
+- Name, Email, Role (Badge), Status (active/inactive), Actions (DropdownMenu)
+- Change role (Admin ↔ Member) via `PATCH /api/users/[id]/role`
+- Deactivate via `DELETE /api/users/[id]`
+
+**[NEW] `components/admin/InviteMemberDialog.tsx`** — shadcn `Dialog` with email Input + send button.
+- Calls `POST /api/invite`
+- Shows success or error state via Sonner toast
+
+---
+
+## Phase 12 — Stock Alert Logic
+
+Evaluated synchronously on every stock mutation (POST /api/transactions, PATCH /api/products/[id]/quantity):
+
+```typescript
+if (product.quantity < product.minThreshold) {
+  await prisma.stockAlert.upsert({ where: { productId }, 
+    update: { alertType: "LOW_STOCK" },
+    create: { productId, alertType: "LOW_STOCK" } });
+} else if (product.quantity > product.maxThreshold) {
+  await prisma.stockAlert.upsert({ ... alertType: "OVERSTOCK" });
+} else {
+  await prisma.stockAlert.deleteMany({ where: { productId } });
+}
+```
+
+Alerts surface on:
+1. Dashboard `AlertBanner`
+2. Product list `StockBadge` column
+3. **[NEW] `app/(dashboard)/admin/alerts/page.tsx`** — Full list of currently active alerts
+
+---
+
+## Phase 13 — Zod Validators
+
+**[NEW] `lib/validators/product.ts`** — Schema for create/update product.
+
+**[NEW] `lib/validators/transaction.ts`** — Schema for take item (quantity > 0, purpose >= 10 chars).
+
+**[NEW] `lib/validators/invite.ts`** — Email format validation.
+
+All validators are shared between client-side `react-hook-form` and server-side API route checks.
+
+---
+
+## Phase 14 — UI Polish & Error States
+
+- **Skeleton loaders** on all data-fetching Server Components via `loading.tsx` files
+- **Error boundaries** via `error.tsx` files for each route segment
+- **403 page** for unauthorized role access
+- **Sonner** toasts for all mutations (success, error)
+- **Responsive layout**: Sidebar collapses to hamburger on mobile (shadcn sidebar handles this)
+- **Dark mode support** via Tailwind `dark:` classes + shadcn theming
+
+---
+
+## Phase 15 — README & Docker
+
+**[NEW] `README.md`** — Setup guide:
+1. Copy `.env.example` → `.env`
+2. `docker-compose up -d`
+3. Configure Keycloak realm + client
+4. `npx prisma migrate dev`
+5. `npx prisma db seed`
+6. `npm run dev`
+
+---
+
+## Files Summary
+
+### New Files Count: ~55+ files
+
+| Component | New Files |
+|---|---|
+| Infrastructure | docker-compose.yml, .env.example, middleware.ts |
+| Database | prisma/schema.prisma, prisma/seed.ts, lib/prisma.ts |
+| Auth | lib/auth.ts, lib/tokens.ts, lib/mailer.ts, app/api/auth/[...nextauth]/route.ts |
+| Pages | ~12 page.tsx files |
+| API Routes | ~15 route.ts files |
+| Components | ~20 components |
+| Validators | 3 Zod schema files |
+
+---
+
+## Implementation MVP Phases (Timeline)
+
+| Phase | Work | Duration |
+|---|---|---|
+| **Phase 1–2** | Bootstrap, DB schema, Docker | Week 1 |
+| **Phase 3–4** | Auth (Keycloak + NextAuth), Invite system | Week 1–2 |
+| **Phase 5–6** | Layout shell, Dashboard | Week 2 |
+| **Phase 7–8** | Categories + Products (admin CRUD) | Week 2–3 |
+| **Phase 9–10** | Take item flow + Usage logs | Week 3–4 |
+| **Phase 11–12** | User management + Stock alerts | Week 4 |
+| **Phase 13–15** | Validators, polish, README, Docker | Week 4–5 |
+
+---
+
+## Open Questions
+
+> [!IMPORTANT]
+> **Supabase project**: Have you already created a Supabase project, or should I include setup instructions from scratch?
+
+> [!NOTE]
+> **Auth style**: For the login page, do you want **email + password** or **magic link** (passwordless)? Both are supported by Supabase Auth.
+
+> [!NOTE]
+> **Deployment**: Vercel (recommended — works great with Supabase) or a different host?
+
+> [!NOTE]
+> **Keycloak** will be integrated in a future phase. The Supabase Auth integration is designed so the auth layer can be swapped with minimal changes.
+
+---
+
+## Verification Plan
+
+### Automated
+- `npx prisma validate` — schema correctness
+- TypeScript `tsc --noEmit` — type safety across all files
+- Zod schema tests on validators
+
+### Manual Browser Tests
+1. Login via Keycloak → lands on `/dashboard`
+2. Admin: Add category → Add product → Verify appears in product list with correct badge
+3. Member: Browse inventory → "Take Item" → Enter purpose → Confirm → Verify stock decrements + log appears
+4. Admin: View `/logs` → filter by user/product/date
+5. Admin: Invite member → member receives email → registers → gains access
+6. Verify `/admin/*` redirects member to 403 page
+7. Trigger low-stock (take item below threshold) → verify alert badge on dashboard

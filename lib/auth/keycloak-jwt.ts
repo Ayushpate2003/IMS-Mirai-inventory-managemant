@@ -9,6 +9,22 @@ const issuer = url && realm ? `${url}/realms/${realm}` : ''
 const JWKS = jwksUrl ? jose.createRemoteJWKSet(new URL(jwksUrl)) : null
 
 /**
+ * Reads roles from Keycloak access token payload.
+ * Supports both realm roles and client-specific roles.
+ */
+export function getEffectiveKeycloakRoles(payload: jose.JWTPayload): string[] {
+  const realmRoles = (payload.realm_access as { roles?: string[] })?.roles ?? []
+  const resourceAccess = payload.resource_access as
+    | Record<string, { roles?: string[] }>
+    | undefined
+  const clientRoles = clientId ? resourceAccess?.[clientId]?.roles ?? [] : []
+
+  return Array.from(new Set([...realmRoles, ...clientRoles])).map((role) =>
+    role.trim().toLowerCase()
+  )
+}
+
+/**
  * Verify a Keycloak-issued access token (signature + issuer + audience).
  * Shared by getSession and /api/auth/keycloak-check.
  */

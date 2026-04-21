@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { cookies } from 'next/headers'
 import { getKeycloakConfig } from '@/lib/keycloak/config'
 import { verifyKeycloakAccessToken } from '@/lib/auth/keycloak-jwt'
@@ -35,28 +35,37 @@ function getEffectiveKeycloakRoles(payload: Record<string, unknown>): string[] {
   )
 }
 
-export async function POST(request: Request) {
+export async function POST(req: NextRequest) {
+  console.log('[KeycloakCheck] POST request received at ' + new Date().toISOString())
   try {
-    const authHeader = request.headers.get('Authorization')
+    const authHeader = req.headers.get('Authorization')
     if (!authHeader?.startsWith('Bearer ')) {
-      return NextResponse.json({ error: 'Missing or invalid token' }, { status: 401 })
+      console.error('[KeycloakCheck] Missing or invalid Authorization header')
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const token = authHeader.split('Bearer ')[1]
+    const token = authHeader.split(' ')[1]
+    console.log('[KeycloakCheck] Verifying token...')
     const payload = await verifyKeycloakAccessToken(token)
+
     if (!payload) {
+      console.error('[KeycloakCheck] Token verification failed')
       return NextResponse.json({ error: 'Invalid token' }, { status: 401 })
     }
 
+    const { sub } = payload
     const email = (
       (payload.email as string) ||
       (payload.preferred_username as string)
-    )?.trim().toLowerCase()
+    )
+      ?.trim()
+      .toLowerCase()
 
-    const sub = payload.sub as string
+    console.log(`[KeycloakCheck] Email: ${email}, Sub: ${sub}`)
 
-    if (!email || !sub) {
-      return NextResponse.json({ error: 'Token missing required claims' }, { status: 400 })
+    if (!email) {
+      console.error('[KeycloakCheck] No email found in payload')
+      return NextResponse.json({ error: 'Email required' }, { status: 400 })
     }
     // #region agent log
     console.log('[DBG-dc41a6][H6] keycloak-check claims', {
@@ -100,6 +109,7 @@ export async function POST(request: Request) {
     // #endregion
 
     if (profile) {
+      console.log(`[KeycloakCheck] Found existing profile for: ${email}, Active: ${profile.is_active}, Role: ${profile.role}`)
       if (!profile.is_active) {
         return NextResponse.json(
           { allowed: false, isAdmin: false, email, error: 'User account is deactivated' },
@@ -126,7 +136,7 @@ export async function POST(request: Request) {
 
     if (hasAdminRole) {
       console.log(`[KeycloakCheck] Auto-provisioning admin profile for ${email}`)
-      const { error: createError } = await supabaseAdmin
+      const { data: newProfile, error: createError } = await supabaseAdmin
         .from('profiles')
         .insert({
           id: sub,
@@ -135,12 +145,15 @@ export async function POST(request: Request) {
           role: 'admin' as const,
           is_active: true,
         })
+        .select()
+        .single()
 
       if (createError) {
         console.error('[KeycloakCheck] Failed to create admin profile:', createError)
         return NextResponse.json({ error: 'Failed to create admin profile' }, { status: 500 })
       }
 
+      console.log(`[KeycloakCheck] Successfully created admin profile for ${email}`)
       return NextResponse.json({ allowed: true, isAdmin: true, email, profileId: sub })
     }
 
@@ -212,7 +225,7 @@ export async function POST(request: Request) {
     response.cookies.delete(PENDING_INVITE_COOKIE)
     return response
   } catch (error) {
-    console.error('[KeycloakCheck] Unexpected error:', error)
+    console.error('[KeycloakCheck] UNHANDLED ERROR:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

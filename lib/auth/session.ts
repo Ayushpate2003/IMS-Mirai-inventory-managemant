@@ -2,7 +2,8 @@ import { cache } from 'react'
 import { createClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
 import { cookies } from 'next/headers'
-import { verifyKeycloakAccessToken } from '@/lib/auth/keycloak-jwt'
+import { verifyKeycloakAccessToken, getEffectiveKeycloakRoles } from '@/lib/auth/keycloak-jwt'
+import { supabaseAdmin } from '@/lib/supabase/admin'
 import type { Database } from '@/lib/supabase/database.types'
 
 type ProfileRow = Database['public']['Tables']['profiles']['Row']
@@ -20,12 +21,14 @@ export const getSession = cache(async () => {
   const kcToken = cookieStore.get('kc_token')?.value
 
   if (!kcToken) {
+    console.log('[getSession] No kc_token found, redirecting to /login')
     redirect('/login')
   }
 
   const supabase = await createClient()
   const payload = await verifyKeycloakAccessToken(kcToken)
   if (!payload) {
+    console.log('[getSession] Token verification failed, redirecting to /login')
     redirect('/login')
   }
 
@@ -35,17 +38,23 @@ export const getSession = cache(async () => {
   )?.trim().toLowerCase()
 
   if (!email) {
+    console.log('[getSession] No email in payload, redirecting to /login')
     redirect('/login')
   }
 
-  const { data: profile } = await supabase
+  const { data: profile, error: profileError } = await supabaseAdmin
     .from('profiles')
     .select('*')
     .ilike('email', email)
     .maybeSingle()
 
+  if (profileError) {
+    console.error('[getSession] Supabase profile error:', profileError)
+  }
+
   if (profile) {
     if (profile.is_active === false) {
+      console.log(`[getSession] Profile deactivated for ${email}, redirecting to /login`)
       redirect('/login')
     }
     return {
@@ -58,7 +67,45 @@ export const getSession = cache(async () => {
     }
   }
 
-  // Profiles are provisioned by /api/auth/keycloak-check only.
+  // --- AUTO-PROVISION ADMINS OR SYSTEM USERS ---
+  const kcRoles = getEffectiveKeycloakRoles(payload)
+  const isKcAdmin = kcRoles.includes('admin')
+  const masterAdminEmail = process.env.KEYCLOAK_ADMIN_EMAIL?.trim().toLowerCase()
+  const isMasterAdmin = masterAdminEmail && email === masterAdminEmail
+
+  if (isKcAdmin || isMasterAdmin) {
+    console.log(`[getSession] No profile found for admin ${email}, auto-provisioning...`)
+    const { sub } = payload
+    const { data: newProfile, error: createError } = await supabaseAdmin
+      .from('profiles')
+      .insert({
+        id: sub as string,
+        email,
+        name: (payload.name as string) || email.split('@')[0],
+        role: 'admin',
+        is_active: true,
+      })
+      .select()
+      .single()
+
+    if (createError) {
+      console.error('[getSession] Failed to auto-provision admin profile:', createError)
+      redirect('/login')
+    }
+
+    console.log(`[getSession] Successfully auto-provisioned admin profile for ${email}`)
+    return {
+      user: {
+        id: newProfile.id,
+        email: newProfile.email,
+        user_metadata: { name: newProfile.name },
+      },
+      profile: newProfile,
+    }
+  }
+
+  console.log(`[getSession] No profile found for ${email} and not an admin, redirecting to /login`)
+  // Regular members are provisioned by /api/auth/keycloak-check during invite flow.
   redirect('/login')
 })
 

@@ -10,7 +10,6 @@
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";     -- For gen_random_uuid()
 CREATE EXTENSION IF NOT EXISTS "pg_trgm";      -- For fuzzy text search on product names
 
-
 -- =============================================================
 -- 1. ENUMS
 -- =============================================================
@@ -20,7 +19,9 @@ CREATE TYPE user_role AS ENUM ('admin', 'member');
 CREATE TYPE transaction_type AS ENUM (
   'take',          -- Member or admin takes item from stock
   'admin_add',     -- Admin manually adds stock
-  'admin_remove'   -- Admin manually removes stock
+  'admin_remove',  -- Admin manually removes stock
+  'return',        -- Member returns item
+  'replace'        -- Member replaces item
 );
 
 CREATE TYPE alert_type AS ENUM (
@@ -28,11 +29,12 @@ CREATE TYPE alert_type AS ENUM (
   'overstock'    -- quantity > max_threshold
 );
 
+CREATE TYPE governance_type AS ENUM ('none', 'admin_approval');
+
+CREATE TYPE request_status AS ENUM ('pending', 'approved', 'rejected', 'cancelled');
 
 -- =============================================================
 -- 2. PROFILES
--- Extends auth.users (Supabase Auth).
--- A database trigger auto-creates this row on user signup.
 -- =============================================================
 
 CREATE TABLE IF NOT EXISTS public.profiles (
@@ -44,6 +46,81 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   created_at  TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
   updated_at  TIMESTAMPTZ   NOT NULL DEFAULT NOW()
 );
+
+-- =============================================================
+-- 4. CATEGORIES
+-- =============================================================
+
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS governance_type governance_type NOT NULL DEFAULT 'none';
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS description TEXT;
+
+-- =============================================================
+-- 11. INVENTORY REQUESTS (Approval Workflow)
+-- =============================================================
+
+CREATE TABLE IF NOT EXISTS public.inventory_requests (
+  id            UUID            PRIMARY KEY DEFAULT gen_random_uuid(),
+  product_id    UUID            NOT NULL REFERENCES public.products(id),
+  user_id       UUID            NOT NULL REFERENCES public.profiles(id),
+  quantity      INTEGER         NOT NULL CHECK (quantity > 0),
+  purpose       TEXT            NOT NULL,
+  status        request_status  NOT NULL DEFAULT 'pending',
+  admin_note    TEXT,
+  processed_at  TIMESTAMPTZ,
+  processed_by  UUID            REFERENCES public.profiles(id),
+  created_at    TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
+  updated_at    TIMESTAMPTZ     NOT NULL DEFAULT NOW()
+);
+
+CREATE TRIGGER inventory_requests_updated_at
+  BEFORE UPDATE ON public.inventory_requests
+  FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- =============================================================
+-- 12. AUDIT LOGS
+-- =============================================================
+
+CREATE TABLE IF NOT EXISTS public.audit_logs (
+  id            UUID          PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_id      UUID          NOT NULL REFERENCES public.profiles(id),
+  action        TEXT          NOT NULL, -- e.g., 'UPDATE_ROLE', 'DELETE_PRODUCT'
+  entity_type   TEXT          NOT NULL, -- e.g., 'profile', 'product'
+  entity_id     UUID          NOT NULL,
+  metadata      JSONB,        -- Store before/after state if needed
+  created_at    TIMESTAMPTZ   NOT NULL DEFAULT NOW()
+);
+
+-- =============================================================
+-- 13. ROW LEVEL SECURITY (RLS) POLICIES
+-- =============================================================
+
+-- ── inventory_requests ────────────────────────────────────────
+ALTER TABLE public.inventory_requests ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "requests_select_own"
+  ON public.inventory_requests FOR SELECT
+  USING (auth.uid() = user_id);
+
+CREATE POLICY "requests_select_admin"
+  ON public.inventory_requests FOR SELECT
+  USING (public.is_admin());
+
+CREATE POLICY "requests_insert_own"
+  ON public.inventory_requests FOR INSERT
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "requests_update_admin"
+  ON public.inventory_requests FOR UPDATE
+  USING (public.is_admin());
+
+-- ── audit_logs ───────────────────────────────────────────────
+ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "audit_logs_select_admin"
+  ON public.audit_logs FOR SELECT
+  USING (public.is_admin());
+
+-- (Insert policy for audit logs should be restricted to service role or special triggers)
 
 -- Index for fast role lookups
 CREATE INDEX IF NOT EXISTS idx_profiles_role ON public.profiles(role);

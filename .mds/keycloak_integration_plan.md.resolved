@@ -1,0 +1,291 @@
+# IMS Mirai — Keycloak + Invite Member Integration Plan
+
+> **Goal:** Add Keycloak (Google SSO) as the primary authentication provider alongside the existing Supabase email/password login. Also improve the existing invite-member flow to fully create the user's profile on token consumption.
+
+---
+
+## Current Architecture (What Exists)
+
+| Layer | Current State |
+|-------|--------------|
+| **Auth** | Supabase `signInWithPassword` (email + password only) |
+| **Session** | `@supabase/ssr` cookies via `lib/supabase/middleware.ts` |
+| **Role check** | `profiles` table → `role: 'admin' \| 'member'` |
+| **Invite flow** | Admin sends token via Resend email → member accepts at `/invite/accept?token=` → `supabase.auth.signUp()` |
+| **Middleware** | Wraps every route via `updateSession()` |
+| **Invite tracking** | `invite_tokens` table (`email`, `token_hash`, `expires_at`, `used_at`, `sent_by_id`) |
+
+---
+
+## What We Are Adding
+
+1. **Keycloak SSO** — "Sign in with Google" button powered by Keycloak (as the identity broker).
+2. **Dual login** — Keep existing email + password login; Keycloak is an *additional* option.
+3. **Invite Enhancement** — When an invited member accepts and creates their account, automatically create their `profiles` row with `role: 'member'`.
+
+---
+
+## Phase 1 — Keycloak Server Setup (Manual / DevOps)
+
+> Do this first. No code changes needed yet.
+
+### 1.1 Create Keycloak Realm & Client
+
+1. Open **Keycloak Admin Console** → create realm (e.g. `ims-mirai`).
+2. **Clients** → **Create client**:
+   - Type: `OpenID Connect`
+   - Client ID: `ims-mirai-app`
+   - Client authentication: **OFF** (public SPA)
+   - Standard flow: **ON**
+3. **Login settings:**
+   - Root URL: `http://localhost:3000`
+   - Valid redirect URIs: `http://localhost:3000/*`
+   - Valid post-logout URIs: `http://localhost:3000/login`
+   - Web origins: `http://localhost:3000`
+
+### 1.2 Add Google Identity Provider
+
+1. **Identity Providers** → **Google**
+2. Alias: `google`
+3. Paste Google OAuth **Client ID** + **Client Secret** (from Google Cloud Console)
+4. Default scope: `openid profile email`
+
+### 1.3 Picture Mapper (optional but recommended)
+
+- IdP Mapper type: Attribute Importer → `picture` → user attribute `picture`
+- Client mapper → add `picture` claim to ID token
+
+---
+
+## Phase 2 — Environment Variables
+
+Add to `.env.local` (already covered by `.env*` in `.gitignore`):
+
+```env
+# Keycloak
+NEXT_PUBLIC_KEYCLOAK_URL=http://your-keycloak-host
+NEXT_PUBLIC_KEYCLOAK_REALM=ims-mirai
+NEXT_PUBLIC_KEYCLOAK_CLIENT_ID=ims-mirai-app
+
+# Super admin — always has admin privileges without a profiles row
+NEXT_PUBLIC_KEYCLOAK_ADMIN_EMAIL=you@yourcompany.com
+```
+
+---
+
+## Phase 3 — Install Dependencies
+
+```bash
+npm install keycloak-js jose
+```
+
+| Package | Purpose |
+|---------|---------|
+| `keycloak-js` | Official Keycloak browser adapter |
+| `jose` | Server-side JWT / JWKS verification |
+
+---
+
+## Phase 4 — New Files to Create
+
+### 4.1 `lib/keycloak/config.ts`
+Config builder and helpers:
+- `isKeycloakConfigured` flag (check if env vars are set)
+- Login URL builder with `kc_idp_hint=google`
+- Logout URL builder with post-logout redirect
+
+### 4.2 `lib/keycloak/context.tsx`
+`KeycloakAuthProvider` React context (client component):
+- Initializes `keycloak-js` on mount
+- Stores `access_token` + `id_token` in `sessionStorage`
+- Exposes `{ user, isAdmin, isReady, login, logout }`
+- User object shape: `{ email, name, picture, keycloakId }`
+
+### 4.3 `app/api/auth/keycloak-check/route.ts`
+`POST` endpoint — verifies a Keycloak bearer token server-side:
+1. Fetch JWKS from `${KEYCLOAK_URL}/realms/${REALM}/protocol/openid-connect/certs`
+2. Verify token signature with `jose`
+3. Extract `email` from claims
+4. If email === `NEXT_PUBLIC_KEYCLOAK_ADMIN_EMAIL` → `{ allowed: true, isAdmin: true }`
+5. Else query `profiles` table for `role` → `{ allowed, isAdmin }`
+
+### 4.4 `app/auth/keycloak-callback/route.ts`
+Handles OAuth redirect from Keycloak:
+- Exchanges `code` for tokens
+- Sets a short-lived session cookie or redirects to `/dashboard`
+
+---
+
+## Phase 5 — Modify Existing Files
+
+### 5.1 `app/(auth)/login/page.tsx`
+
+Add a **"Sign in with Google"** button below the existing form:
+
+```
+┌─────────────────────────────┐
+│  Email                       │
+│  Password                    │
+│  [Sign in]                   │
+│  ─────────── OR ──────────── │
+│  [G  Sign in with Google]    │  ← NEW
+└─────────────────────────────┘
+```
+
+Button calls `keycloak.login({ idpHint: 'google' })` or redirects to the Keycloak login URL with `kc_idp_hint=google`.
+
+### 5.2 `app/(dashboard)/layout.tsx`
+
+Wrap `children` with `<KeycloakAuthProvider>` so any dashboard page can access the Keycloak user context.
+
+### 5.3 `middleware.ts`
+
+Extend to support dual-auth:
+- If valid Supabase session cookie → proceed (current behaviour)
+- If `Authorization: Bearer <keycloak_token>` present → fast-verify and proceed
+- Else → redirect to `/login`
+
+### 5.4 `lib/auth/session.ts`
+
+Add `getKeycloakSession()` alongside existing `getSession()`:
+- Reads Keycloak token from request headers
+- Returns `{ user, isAdmin }` using the `keycloak-check` route logic
+
+---
+
+## Phase 6 — Invite Member Enhancement
+
+### Current Bug
+After `supabase.auth.signUp()` in `/invite/accept`, no `profiles` row is inserted. `getSession()` returns `profile: null`, crashing the dashboard layout for freshly invited members.
+
+### Fix A — `app/api/invite/consume/route.ts`
+
+After consuming the token, upsert into `profiles` using the admin client:
+
+```ts
+await supabaseAdmin.from('profiles').upsert({
+  id: newUser.id,
+  email: invite.email,
+  name: invite.email.split('@')[0],
+  role: invite.role ?? 'member',          // use stored role from token
+})
+```
+
+### Fix B — Add Role to Invite Form
+
+Update `app/(dashboard)/admin/invites/invite-form.tsx`:
+- Add `role` Select field (`member` | `admin`)
+- Send `{ email, role }` in the `POST /api/invite` body
+
+Update `app/api/invite/route.ts`:
+- Accept `role` in the validated body
+- Store `role` in the `invite_tokens` row
+
+---
+
+## Phase 7 — Database Migration
+
+Run once in **Supabase Studio → SQL Editor**:
+
+```sql
+-- 1. Add role to invite_tokens
+ALTER TABLE invite_tokens
+  ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'member'
+  CHECK (role IN ('admin', 'member'));
+
+-- 2. Auto-create profile on Supabase auth signup (safety net)
+CREATE OR REPLACE FUNCTION handle_new_user()
+RETURNS trigger AS $$
+BEGIN
+  INSERT INTO public.profiles (id, email, name, role)
+  VALUES (
+    NEW.id,
+    NEW.email,
+    COALESCE(NEW.raw_user_meta_data->>'name', split_part(NEW.email, '@', 1)),
+    'member'
+  )
+  ON CONFLICT (id) DO NOTHING;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION handle_new_user();
+```
+
+---
+
+## Phase 8 — Admin Users Page Enhancement
+
+Update `app/(dashboard)/admin/users/page.tsx` to show:
+
+| Column | Source |
+|--------|--------|
+| Name | `profiles.name` |
+| Email | `profiles.email` |
+| Role | `profiles.role` badge |
+| Joined | `profiles.created_at` |
+| Invite Status | JOIN with `invite_tokens` |
+| Actions | Change Role / Deactivate |
+
+Admin-only actions (same `requireAdmin()` guard already in `lib/auth/session.ts`).
+
+---
+
+## Implementation Order & Effort
+
+| # | Task | Effort |
+|---|------|--------|
+| 1 | Keycloak server setup (manual) | ~30 min |
+| 2 | Add env vars | 5 min |
+| 3 | `npm install keycloak-js jose` | 2 min |
+| 4 | `lib/keycloak/config.ts` | 20 min |
+| 5 | `lib/keycloak/context.tsx` | 1 hr |
+| 6 | `app/api/auth/keycloak-check/route.ts` | 45 min |
+| 7 | Add Google button to login page | 30 min |
+| 8 | Run Supabase migration SQL | 10 min |
+| 9 | Fix invite consume → upsert profiles | 30 min |
+| 10 | Add role selector to invite form | 30 min |
+| 11 | Middleware + layout updates | 1 hr |
+| 12 | Admin users page | 1 hr |
+
+---
+
+## Key Notes
+
+> [!IMPORTANT]
+> Complete **Phase 1 (Keycloak server setup)** before writing any code. All env vars must be available first.
+
+> [!WARNING]
+> Without the **Phase 7 database trigger**, new invited members will have no `profiles` row → dashboard layout will crash for them immediately after signup.
+
+> [!NOTE]
+> Existing email/password users are **not affected**. Keycloak login is additive — both paths work independently.
+
+---
+
+## Files Touch Map
+
+```
+NEW FILES:
+  lib/keycloak/config.ts
+  lib/keycloak/context.tsx
+  app/api/auth/keycloak-check/route.ts
+  app/auth/keycloak-callback/route.ts
+
+MODIFIED FILES:
+  app/(auth)/login/page.tsx                        + Google SSO button
+  app/(dashboard)/layout.tsx                       + KeycloakAuthProvider wrapper
+  middleware.ts                                    + dual-auth support
+  lib/auth/session.ts                              + getKeycloakSession()
+  app/api/invite/route.ts                          + accept & store role
+  app/api/invite/consume/route.ts                  + upsert profiles on signup
+  app/(dashboard)/admin/invites/invite-form.tsx    + role Select field
+  app/(dashboard)/admin/users/page.tsx             + full user management
+
+DATABASE:
+  invite_tokens → ADD COLUMN role TEXT DEFAULT 'member'
+  auth trigger  → handle_new_user() auto-creates profiles row
+```

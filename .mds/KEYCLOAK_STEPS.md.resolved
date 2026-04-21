@@ -1,0 +1,66 @@
+# Keycloak Configuration Walkthrough
+
+Now that you are successfully logged into the Keycloak Admin Console, here is exactly what you need to click to finish the setup for **IMS Mirai**.
+
+---
+
+## 1. Create the `ims-mirai` Realm
+A "Realm" is like an isolated tenant or database. We need one dedicated to your app instead of using the "master" realm.
+
+1. Look at the very top left of your screen. Under the Keycloak logo, click the dropdown that says **master**.
+2. Click the **Create Realm** button.
+3. In the **Realm name** box, type exactly: `ims-mirai`
+4. Click **Create** (blue button).
+
+*You are now inside the `ims-mirai` realm! Make sure the top-left dropdown says `ims-mirai` for all following steps.*
+
+---
+
+## 2. Disable HTTPS (SSL) Requirement for this new Realm
+Just like we disabled it for the master realm, we must do it for your new realm so you don't get locked out.
+
+1. On the left sidebar, under **Configure**, click **Realm settings**.
+2. Stay on the **General** tab and scroll down until you see **Require SSL**.
+3. Change the dropdown from `external` to **`none`**.
+4. Click the **Save** button at the bottom.
+
+---
+
+## 3. Create the App Client
+The "Client" tells Keycloak that your Next.js app is allowed to log users in.
+
+1. On the left sidebar, under **Manage**, click **Clients**.
+2. Click the blue **Create client** button.
+3. **General Settings:**
+   * **Client type:** `OpenID Connect`
+   * **Client ID:** `   `
+   * Click **Next**.
+4. **Capability Config:**
+   * Turn **Client authentication** toggle: **ON**
+   * Keep **Standard flow** toggle: **ON**
+   * Click **Next**.
+5. **Login Settings:**
+   * **Valid redirect URIs:** Type `http://localhost:3000/*` 
+      *(Note: If you deploy the app later, you will add your production URL here too)*
+   * **Web origins:** Type `http://localhost:3000` (or `*` for easy testing)
+   * Click **Save**.
+
+---
+
+## 4. Add the Google "Sign in" Provider
+This tells Keycloak to show the Google login button and how to connect to Google.
+
+1. On the left sidebar, click **Identity providers**.
+2. Click the **Google** card.
+3. *Stop here for a second*. Scroll down to the bottom of the page and find the **Redirect URI**. Copy this link (it looks like `http://keycloak.../realms/ims-mirai/broker/google/endpoint`).
+4. **Go to your Google Cloud Console** (in a new tab):
+   * Create an OAuth Client ID *(APIs & Services > Credentials)*.
+   * Add the **Redirect URI** you just copied from Keycloak.
+   * Google will give you a **Client ID** and a **Client Secret**.
+5. Go back to Keycloak and paste the **Client ID** and **Client Secret** into their respective boxes.
+6. Click **Add** at the bottom.
+
+---
+
+### 🎉 You are Done!
+Your Next.js app is already fully configured in the code. Once you hit "Add" on that Google provider, you can go back to your app at `http://localhost:3000/login`, click the Google button, and it will work perfectly!

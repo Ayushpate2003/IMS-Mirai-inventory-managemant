@@ -55,6 +55,12 @@ export async function POST(request: Request) {
 
     const { email, role } = result.data
     const { rawToken, tokenHash, expiresAt } = generateInviteToken()
+    console.log('[InviteAPI] invite request', {
+      invitedEmail: email,
+      requestedRole: role,
+      tokenHashPreview: tokenHash.slice(0, 12),
+      expiresAt: expiresAt.toISOString(),
+    })
 
     // Store token in DB using Admin client. The `token` column stores the hash.
     const { error: dbError } = await supabaseAdmin
@@ -71,6 +77,42 @@ export async function POST(request: Request) {
       console.error('DB Error:', dbError)
       return NextResponse.json({ error: 'Failed to create invite token' }, { status: 500 })
     }
+    console.log('[InviteAPI] invite row inserted', {
+      invitedEmail: email,
+      tokenHashPreview: tokenHash.slice(0, 12),
+    })
+
+    // Ensure a user lifecycle record exists before first login.
+    const { data: existingUserRecord } = await supabaseAdmin
+      .from('users')
+      .select('email')
+      .ilike('email', email)
+      .maybeSingle()
+
+    const userLifecycleMutation = existingUserRecord
+      ? supabaseAdmin
+          .from('users')
+          .update({ status: 'invited' })
+          .ilike('email', email)
+      : supabaseAdmin
+          .from('users')
+          .insert({
+            email,
+            role: 'user',
+            status: 'invited',
+          })
+
+    const { error: userUpsertError } = await userLifecycleMutation
+
+    if (userUpsertError) {
+      console.error('User lifecycle upsert error:', userUpsertError)
+      return NextResponse.json({ error: 'Failed to sync user invite state' }, { status: 500 })
+    }
+    console.log('[InviteAPI] user lifecycle synced', {
+      invitedEmail: email,
+      userStatus: 'invited',
+      lifecycleAction: existingUserRecord ? 'updated' : 'created',
+    })
 
     // Send email (non-blocking for local/dev fallback)
     try {

@@ -27,6 +27,11 @@ export async function middleware(request: NextRequest) {
   }
 
   const kcToken = request.cookies.get('kc_token')?.value
+  console.log('[Middleware] request gate', {
+    pathname,
+    hasKcToken: Boolean(kcToken),
+    kcTokenPreview: kcToken?.slice(0, 8) ?? null,
+  })
   // #region agent log
   console.log('[DBG-dc41a6][H8] middleware gate', {
     pathname,

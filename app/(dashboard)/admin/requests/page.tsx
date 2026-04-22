@@ -23,7 +23,7 @@ export default async function RequestsPage() {
     .select(`
       *,
       product:products(name, sku, quantity, unit),
-      user:profiles(name, email)
+      user:profiles!inventory_requests_user_id_fkey(name, email)
     `)
     .order('created_at', { ascending: false })
 

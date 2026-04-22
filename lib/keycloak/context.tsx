@@ -114,13 +114,14 @@ export function KeycloakAuthProvider({ children }: { children: React.ReactNode }
             })
           }
 
-          // Fetch access policy from backend (reads pending_invite_token cookie).
+          // Fetch access policy from backend (reads pending_invite_token httpOnly cookie).
           const response = await fetch('/api/auth/keycloak-check', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               'Authorization': `Bearer ${keycloak.token}`
-            }
+            },
+            credentials: 'same-origin'
           })
 
           const data = await response.json()

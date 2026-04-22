@@ -44,6 +44,18 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Failed to consume token' }, { status: 500 })
     }
 
+    await supabaseAdmin
+      .from('users')
+      .upsert(
+        {
+          email,
+          role: 'user',
+          status: 'active',
+          last_login_at: new Date().toISOString(),
+        },
+        { onConflict: 'email' }
+      )
+
     cookieStore.delete('pending_invite_token')
     return NextResponse.json({ success: true })
   } catch (error) {

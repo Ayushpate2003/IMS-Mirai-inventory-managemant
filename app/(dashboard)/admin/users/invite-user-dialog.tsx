@@ -30,7 +30,15 @@ export function InviteUserDialog() {
     try {
       const result = await inviteUser(email)
       if (result.success) {
-        toast.success(`Invite sent to ${email}`)
+        if ('warning' in result && result.warning) {
+          toast.warning(result.warning)
+          if ('inviteLink' in result && result.inviteLink) {
+            await navigator.clipboard.writeText(result.inviteLink)
+            toast.success('Invite link copied to clipboard')
+          }
+        } else {
+          toast.success(`Invite sent to ${email}`)
+        }
         setOpen(false)
         setEmail('')
       } else {

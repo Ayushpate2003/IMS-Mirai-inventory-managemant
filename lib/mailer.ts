@@ -3,41 +3,43 @@ import { Resend } from 'resend'
 const resend = new Resend(process.env.RESEND_API_KEY)
 
 /**
- * Sends an invite email via Resend.
+ * Sends an invite email through Supabase Edge Function.
  */
 export async function sendInviteEmail(email: string, token: string) {
-  if (!process.env.RESEND_API_KEY) {
-    throw new Error('RESEND_API_KEY is not configured')
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'
+
+  if (!supabaseUrl) {
+    throw new Error('NEXT_PUBLIC_SUPABASE_URL is not configured')
+  }
+  if (!serviceRoleKey) {
+    throw new Error('SUPABASE_SERVICE_ROLE_KEY is not configured')
   }
 
-  const inviteLink = `${process.env.NEXT_PUBLIC_APP_URL}/invite/accept?token=${token}`
+  const endpoint = `${supabaseUrl}/functions/v1/send-invite-email`
+  const inviteLink = `${appUrl}/invite/accept?token=${token}`
 
-  const { data, error } = await resend.emails.send({
-    from: process.env.RESEND_FROM || 'onboarding@resend.dev',
-    to: email,
-    subject: 'You have been invited to IMS Mirai',
-    html: `
-      <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
-        <h2 style="color: #0f172a; margin-top: 0;">Welcome to IMS Mirai</h2>
-        <p style="color: #475569; line-height: 1.6;">An administrator has invited you to join the Inventory Management System.</p>
-        <div style="margin: 32px 0;">
-          <a href="${inviteLink}" 
-             style="background-color: #0f172a; color: white; padding: 12px 24px; border-radius: 6px; text-decoration: none; font-weight: 500;">
-            Accept Invitation
-          </a>
-        </div>
-        <p style="color: #64748b; font-size: 14px;">This invite link will expire in 72 hours.</p>
-        <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 32px 0;" />
-        <p style="color: #94a3b8; font-size: 12px;">If you weren't expecting this invite, you can safely ignore this email.</p>
-      </div>
-    `,
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${serviceRoleKey}`,
+      apikey: serviceRoleKey,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      email,
+      inviteLink,
+      appName: 'IMS Mirai',
+    }),
   })
 
-  if (error) {
-    throw new Error(`Failed to send email: ${error.message}`)
+  if (!response.ok) {
+    const body = await response.text()
+    throw new Error(`Failed to send invite email via Supabase function: ${body}`)
   }
 
-  return data
+  return response.json()
 }
 
 /**

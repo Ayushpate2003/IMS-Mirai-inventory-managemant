@@ -14,6 +14,7 @@ import { format } from 'date-fns'
 import { CategoryForm } from './category-form'
 import { DeleteCategoryButton } from './delete-button'
 
+import { Badge } from '@/components/ui/badge'
 import { getSession } from '@/lib/auth/session'
 import { Shield, ShieldAlert, FileText } from 'lucide-react'
 

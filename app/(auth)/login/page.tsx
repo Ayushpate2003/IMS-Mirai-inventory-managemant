@@ -22,7 +22,8 @@ const ERROR_MESSAGES: Record<string, string> = {
   invite_expired: 'This invite link has expired. Please request a new one.',
   invite_already_used: 'This invite link has already been used.',
   invite_email_mismatch: 'Your Google account email does not match the invited email address.',
-  invite_required: 'You need a valid invite link to access this system.',
+  invite_required:
+    'Use the original invite link sent to your email, then sign in with that exact invited email address.',
   unauthorized: 'You are not authorized to access this system.',
 }
 

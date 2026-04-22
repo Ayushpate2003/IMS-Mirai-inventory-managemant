@@ -2,7 +2,8 @@ import { cache } from 'react'
 import { createClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
 import { cookies } from 'next/headers'
-import { verifyKeycloakAccessToken, getEffectiveKeycloakRoles } from '@/lib/auth/keycloak-jwt'
+import { verifyKeycloakAccessToken } from '@/lib/auth/keycloak-jwt'
+import { mapKeycloakRolesToAppRole } from '@/lib/auth/role-map'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import type { Database } from '@/lib/supabase/database.types'
 
@@ -68,8 +69,8 @@ export const getSession = cache(async () => {
   }
 
   // --- AUTO-PROVISION ADMINS OR SYSTEM USERS ---
-  const kcRoles = getEffectiveKeycloakRoles(payload)
-  const isKcAdmin = kcRoles.includes('admin')
+  const mappedRole = mapKeycloakRolesToAppRole(payload)
+  const isKcAdmin = mappedRole === 'admin'
   const masterAdminEmail = process.env.KEYCLOAK_ADMIN_EMAIL?.trim().toLowerCase()
   const isMasterAdmin = masterAdminEmail && email === masterAdminEmail
 

@@ -1,5 +1,5 @@
-import { createClient } from '@/lib/supabase/server'
 import { requireAdmin } from '@/lib/auth/session'
+import { supabaseAdmin } from '@/lib/supabase/admin'
 import {
   Table,
   TableBody,
@@ -17,12 +17,19 @@ import { InviteUserDialog } from './invite-user-dialog'
 
 export default async function UsersPage() {
   await requireAdmin()
-  const supabase = await createClient()
-  
-  const { data: users } = await supabase
-    .from('profiles')
-    .select('*')
+
+  const { data: lifecycleUsers } = await supabaseAdmin
+    .from('users')
+    .select('email, role, status, last_login_at, created_at')
     .order('created_at', { ascending: false })
+
+  const { data: profiles } = await supabaseAdmin
+    .from('profiles')
+    .select('id, email, name')
+
+  const profileByEmail = new Map(
+    (profiles || []).map((item) => [item.email.trim().toLowerCase(), item])
+  )
 
   return (
     <div className="space-y-6">
@@ -47,18 +54,24 @@ export default async function UsersPage() {
                 <TableHead>Email</TableHead>
                 <TableHead>Role</TableHead>
                 <TableHead>Status</TableHead>
+                <TableHead>Last Login</TableHead>
                 <TableHead className="text-right">Joined Date</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {users?.map((member) => (
-                <TableRow key={member.id}>
+              {lifecycleUsers?.map((member) => {
+                const profile = profileByEmail.get(member.email.trim().toLowerCase())
+                const lifecycleStatus = member.status ?? 'active'
+                return (
+                <TableRow key={member.email}>
                   <TableCell>
                     <div className="flex items-center gap-3">
                       <Avatar className="h-8 w-8">
-                        <AvatarFallback className="capitalize">{member.name.charAt(0)}</AvatarFallback>
+                        <AvatarFallback className="capitalize">
+                          {(profile?.name || member.email).charAt(0)}
+                        </AvatarFallback>
                       </Avatar>
-                      <span className="font-medium">{member.name}</span>
+                      <span className="font-medium">{profile?.name || member.email.split('@')[0]}</span>
                     </div>
                   </TableCell>
                   <TableCell className="text-muted-foreground">{member.email}</TableCell>
@@ -78,15 +91,23 @@ export default async function UsersPage() {
                     </div>
                   </TableCell>
                   <TableCell>
-                    <Badge variant={member.is_active ? 'secondary' : 'outline'} className={member.is_active ? 'bg-green-100 text-green-800' : ''}>
-                      {member.is_active ? 'Active' : 'Deactivated'}
+                    <Badge
+                      variant={lifecycleStatus === 'active' ? 'secondary' : 'outline'}
+                      className={lifecycleStatus === 'active' ? 'bg-green-100 text-green-800' : ''}
+                    >
+                      {lifecycleStatus === 'active' ? 'Active' : 'Invited'}
                     </Badge>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground text-sm">
+                    {member.last_login_at
+                      ? format(new Date(member.last_login_at), 'MMM d, yyyy h:mm a')
+                      : 'Never'}
                   </TableCell>
                   <TableCell className="text-right text-muted-foreground text-sm">
                     {format(new Date(member.created_at), 'MMM d, yyyy')}
                   </TableCell>
                 </TableRow>
-              ))}
+              )})}
             </TableBody>
           </Table>
         </CardContent>
